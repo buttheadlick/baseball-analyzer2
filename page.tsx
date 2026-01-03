@@ -3,17 +3,21 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
 /**
- * COMPLETE Analyzer Page with:
- * - Real-time green stick figure (face + body)
- * - Ghost overlay (always or 3 checkpoints)
- * - Auto checkpoints + manual override
- * - Scoring + written evaluation
+ * Baseball Analyzer — Phase 2
+ * - Stick figure tracking (pose + face points when available)
+ * - Ghost overlay (Always / 3 checkpoints) + strict lock + preview
+ * - Auto checkpoints (Hit: Load/MaxSep/Contact, Pitch: FootPlant/MaxSep/Release)
+ * - Manual CP set buttons
+ * - Frame-by-frame stepping buttons (-5, -1, +1, +5) that work while paused
+ * - Scoring + Written evaluation modal
+ * - Multi-clip library
+ * - Per-clip SESSION persistence in localStorage (CPs, last score, notes, mode/view/fps, ghost assignment)
  *
  * Dependency:
  *   npm.cmd i @mediapipe/tasks-vision
  */
 
-console.log("✅ RUNNING STABLE STICK + SCORE PAGE.TSX");
+console.log("✅ RUNNING PHASE2 STICK + GHOST + SCORE + STEP + SESSIONS");
 
 type Mode = "pitching" | "hitting";
 type View = "side" | "front";
@@ -30,25 +34,46 @@ type FrameRec = { t: number; frame: number; lmks: Pt[]; sepDeg?: number };
 
 type ScoreReport = {
   mode: Mode;
+  view: View;
   overall: number;
   subs: { posture: number; stability: number; sequencing: number; efficiency: number; power: number };
   notes: string[];
   topFixes: string[];
 };
 
+type SessionData = {
+  clipId: string;
+  clipName: string;
+
+  mode: Mode;
+  view: View;
+  fps: number;
+
+  // ghost assignment
+  ghostClipId: string | null;
+
+  // checkpoints per main clip and per ghost clip
+  cpMain: Partial<Record<CP, number>>;
+  cpGhost: Partial<Record<CP, number>>;
+
+  // last score + written notes
+  lastScore: ScoreReport | null;
+  writtenNotes: string;
+
+  updatedAt: number;
+};
+
+const STORAGE_KEY = "baseballAnalyzer.sessions.v1";
+
 const LM = {
   nose: 0,
-
-  // Face points in MP Pose: 0..10 exist in many videos, not all.
-  // 1..6 eyes, 7..8 ears, 9..10 mouth
-
+  // Face points 0..10 may exist depending on visibility/quality
   lShoulder: 11,
   rShoulder: 12,
   lElbow: 13,
   rElbow: 14,
   lWrist: 15,
   rWrist: 16,
-
   lHip: 23,
   rHip: 24,
   lKnee: 25,
@@ -64,22 +89,18 @@ const avg = (nums: number[]) => {
   if (!v.length) return NaN;
   return v.reduce((a, b) => a + b, 0) / v.length;
 };
-
 function mid(a: Pt, b: Pt): Pt {
   return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 }
-
 function angleFromVecDeg(vx: number, vy: number) {
   return (Math.atan2(vy, vx) * 180) / Math.PI;
 }
-
 function absAngleDiffDeg(a: number, b: number) {
   let d = Math.abs(a - b);
   while (d > 360) d -= 360;
   if (d > 180) d = 360 - d;
   return d;
 }
-
 function hipShoulderSeparationDeg(lmks: Pt[]) {
   const LSh = lmks[LM.lShoulder];
   const RSh = lmks[LM.rShoulder];
@@ -91,7 +112,6 @@ function hipShoulderSeparationDeg(lmks: Pt[]) {
   const hipAng = angleFromVecDeg(RHp.x - LHp.x, RHp.y - LHp.y);
   return absAngleDiffDeg(shAng, hipAng);
 }
-
 function trunkTiltDeg(lmks: Pt[]) {
   const LSh = lmks[LM.lShoulder];
   const RSh = lmks[LM.rShoulder];
@@ -103,11 +123,9 @@ function trunkTiltDeg(lmks: Pt[]) {
   const hpMid = mid(LHp, RHp);
   const vx = shMid.x - hpMid.x;
   const vy = shMid.y - hpMid.y;
-
   // tilt from vertical (0 = vertical)
   return Math.abs(angleFromVecDeg(vx, -vy));
 }
-
 function strideProxy(lmks: Pt[]) {
   const LA = lmks[LM.lAnkle];
   const RA = lmks[LM.rAnkle];
@@ -121,7 +139,6 @@ function drawDot(ctx: CanvasRenderingContext2D, p: Pt, W: number, H: number, r =
   ctx.arc(p.x * W, p.y * H, r, 0, Math.PI * 2);
   ctx.fill();
 }
-
 function drawLine(ctx: CanvasRenderingContext2D, a: Pt, b: Pt, W: number, H: number, w = 2) {
   ctx.lineWidth = w;
   ctx.beginPath();
@@ -129,7 +146,6 @@ function drawLine(ctx: CanvasRenderingContext2D, a: Pt, b: Pt, W: number, H: num
   ctx.lineTo(b.x * W, b.y * H);
   ctx.stroke();
 }
-
 function drawSkeleton(ctx: CanvasRenderingContext2D, lmks: Pt[], W: number, H: number) {
   const P = (i: number) => lmks[i];
 
@@ -140,11 +156,9 @@ function drawSkeleton(ctx: CanvasRenderingContext2D, lmks: Pt[], W: number, H: n
     [LM.lElbow, LM.lWrist],
     [LM.rShoulder, LM.rElbow],
     [LM.rElbow, LM.rWrist],
-
     [LM.lShoulder, LM.lHip],
     [LM.rShoulder, LM.rHip],
     [LM.lHip, LM.rHip],
-
     [LM.lHip, LM.lKnee],
     [LM.lKnee, LM.lAnkle],
     [LM.rHip, LM.rKnee],
@@ -158,7 +172,7 @@ function drawSkeleton(ctx: CanvasRenderingContext2D, lmks: Pt[], W: number, H: n
     drawLine(ctx, pa, pb, W, H, 2);
   }
 
-  // Face landmarks (0..10)
+  // Face landmarks (0..10). Might be missing — draw if present.
   const faceLines: [number, number][] = [
     [1, 2],
     [2, 3],
@@ -170,7 +184,6 @@ function drawSkeleton(ctx: CanvasRenderingContext2D, lmks: Pt[], W: number, H: n
     [3, 7],
     [6, 8],
   ];
-
   for (const [a, b] of faceLines) {
     const pa = P(a);
     const pb = P(b);
@@ -195,7 +208,7 @@ function drawSkeleton(ctx: CanvasRenderingContext2D, lmks: Pt[], W: number, H: n
   }
 }
 
-/** -------- Checkpoint detection (simple but stable) -------- */
+/** -------- Checkpoint detection (improved but still fast/robust) -------- */
 function chooseDominantWrist(hist: FrameRec[]) {
   let sumL = 0, sumR = 0;
   for (let i = 1; i < hist.length; i++) {
@@ -212,6 +225,7 @@ function chooseDominantWrist(hist: FrameRec[]) {
 function detectFootPlant(hist: FrameRec[], fps: number) {
   if (hist.length < 20) return null;
 
+  // pick ankle with more travel as lead leg
   let xTravelL = 0, xTravelR = 0;
   for (let i = 1; i < hist.length; i++) {
     const p = hist[i - 1].lmks;
@@ -223,6 +237,7 @@ function detectFootPlant(hist: FrameRec[], fps: number) {
   }
   const leadIdx = xTravelR >= xTravelL ? LM.rAnkle : LM.lAnkle;
 
+  // stability in Y for a short window
   const stableWindow = Math.max(6, Math.round(fps * 0.06));
   const stableThr = 0.0025;
 
@@ -239,21 +254,33 @@ function detectFootPlant(hist: FrameRec[], fps: number) {
   return null;
 }
 
+function detectPeakWristSpeedFrame(hist: FrameRec[], wristIdx: number, startFrame?: number, endFrame?: number) {
+  const lo = typeof startFrame === "number" ? startFrame : -Infinity;
+  const hi = typeof endFrame === "number" ? endFrame : Infinity;
+
+  let best = -Infinity;
+  let bestFrame: number | null = null;
+
+  for (let i = 1; i < hist.length; i++) {
+    const aRec = hist[i - 1];
+    const bRec = hist[i];
+    if (aRec.frame < lo || bRec.frame > hi) continue;
+
+    const a = aRec.lmks[wristIdx];
+    const b = bRec.lmks[wristIdx];
+    if (!a || !b) continue;
+
+    const v = dist(a, b);
+    if (v > best) { best = v; bestFrame = bRec.frame; }
+  }
+  return bestFrame;
+}
+
 function detectRelease(hist: FrameRec[]) {
   if (hist.length < 20) return null;
   const side = chooseDominantWrist(hist);
   const wIdx = side === "R" ? LM.rWrist : LM.lWrist;
-
-  let best = -Infinity;
-  let bestFrame: number | null = null;
-  for (let i = 1; i < hist.length; i++) {
-    const a = hist[i - 1].lmks[wIdx];
-    const b = hist[i].lmks[wIdx];
-    if (!a || !b) continue;
-    const v = dist(a, b);
-    if (v > best) { best = v; bestFrame = hist[i].frame; }
-  }
-  return bestFrame;
+  return detectPeakWristSpeedFrame(hist, wIdx);
 }
 
 function detectContact(hist: FrameRec[]) {
@@ -261,17 +288,11 @@ function detectContact(hist: FrameRec[]) {
   const side = chooseDominantWrist(hist);
   const wIdx = side === "R" ? LM.rWrist : LM.lWrist;
 
+  // bias toward late portion
   const start = Math.floor(hist.length * 0.6);
-  let best = -Infinity;
-  let bestFrame: number | null = null;
-  for (let i = Math.max(2, start); i < hist.length; i++) {
-    const a = hist[i - 1].lmks[wIdx];
-    const b = hist[i].lmks[wIdx];
-    if (!a || !b) continue;
-    const v = dist(a, b);
-    if (v > best) { best = v; bestFrame = hist[i].frame; }
-  }
-  return bestFrame;
+  const sub = hist.slice(start);
+  const res = detectPeakWristSpeedFrame(sub, wIdx);
+  return res;
 }
 
 function detectLoad(hist: FrameRec[]) {
@@ -288,6 +309,7 @@ function detectLoad(hist: FrameRec[]) {
 
   const dir = Math.sign(end.x - start.x) || 1;
 
+  // find reversal in x direction = "end of gather"
   for (let i = 1; i < window.length; i++) {
     const p = window[i - 1].lmks[wIdx];
     const c = window[i].lmks[wIdx];
@@ -333,7 +355,6 @@ function fmtNum(v: number, d = 1) {
 
 /** -------- Scoring -------- */
 function scoreClamp(x: number) { return clamp(x, 0, 100); }
-
 function scoreFromRange(value: number, goodLo: number, goodHi: number, badLo: number, badHi: number) {
   if (!Number.isFinite(value)) return 0;
   if (value >= goodLo && value <= goodHi) return 100;
@@ -358,11 +379,34 @@ function MetricCard({ label, value, hint }: { label: string; value: string; hint
   );
 }
 
+function safeParseSessions(): Record<string, SessionData> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+function saveSessions(map: Record<string, SessionData>) {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
+
 export default function Page() {
+  // base controls
   const [mode, setMode] = useState<Mode>("pitching");
   const [view, setView] = useState<View>("side");
   const [fps, setFps] = useState(120);
 
+  // clips
   const [clips, setClips] = useState<Clip[]>([]);
   const [mainId, setMainId] = useState<string | null>(null);
   const [ghostId, setGhostId] = useState<string | null>(null);
@@ -370,13 +414,17 @@ export default function Page() {
   const mainClip = useMemo(() => clips.find((c) => c.id === mainId) || null, [clips, mainId]);
   const ghostClip = useMemo(() => clips.find((c) => c.id === ghostId) || null, [clips, ghostId]);
 
+  // ghost controls
   const [ghostMode, setGhostMode] = useState<GhostMode>("checkpoints");
   const [ghostOpacity, setGhostOpacity] = useState(0.35);
+  const [strictCPLock, setStrictCPLock] = useState(false);
 
+  // mediapipe
   const [poseReady, setPoseReady] = useState(false);
   const [poseErr, setPoseErr] = useState<string | null>(null);
   const poseRef = useRef<any>(null);
 
+  // elements
   const vidRef = useRef<HTMLVideoElement | null>(null);
   const ghostVidRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -394,10 +442,8 @@ export default function Page() {
   // baselines
   const baseNoseRef = useRef<Pt | null>(null);
   const baseWristRef = useRef<Pt | null>(null);
-  const ghostBaseNoseRef = useRef<Pt | null>(null);
-  const ghostBaseWristRef = useRef<Pt | null>(null);
 
-  // checkpoints
+  // checkpoints (live state + persisted per session)
   const [cpMain, setCpMain] = useState<Partial<Record<CP, number>>>({});
   const [cpGhost, setCpGhost] = useState<Partial<Record<CP, number>>>({});
 
@@ -406,12 +452,16 @@ export default function Page() {
     sep: NaN, tilt: NaN, stride: NaN, headDrift: NaN, handPath: NaN, relHeight: NaN,
   });
 
-  // stick
+  // stick visibility
   const [showSkeleton, setShowSkeleton] = useState(true);
 
   // scoring modal
   const [scoreOpen, setScoreOpen] = useState(false);
   const [scoreReport, setScoreReport] = useState<ScoreReport | null>(null);
+  const [writtenNotes, setWrittenNotes] = useState("");
+
+  // session map
+  const sessionsRef = useRef<Record<string, SessionData>>({});
 
   const cpList: CP[] = useMemo(() => {
     return mode === "pitching"
@@ -419,7 +469,7 @@ export default function Page() {
       : (["load", "max_sep", "contact"] as HitCP[]);
   }, [mode]);
 
-  /** -------- Load MediaPipe Pose (correct) -------- */
+  /** -------- Load MediaPipe Pose (correct sync detectForVideo) -------- */
   useEffect(() => {
     let cancelled = false;
 
@@ -461,27 +511,126 @@ export default function Page() {
     return () => { cancelled = true; };
   }, []);
 
-  /** Reset analysis when key switches change */
+  /** -------- Sessions: load once on mount -------- */
+  useEffect(() => {
+    sessionsRef.current = safeParseSessions();
+  }, []);
+
+  function ensureSessionForMain(clip: Clip, nextGhostId: string | null, nextMode: Mode, nextView: View, nextFps: number) {
+    const map = sessionsRef.current || {};
+    const existing = map[clip.id];
+    const sess: SessionData = existing ?? {
+      clipId: clip.id,
+      clipName: clip.name,
+      mode: nextMode,
+      view: nextView,
+      fps: nextFps,
+      ghostClipId: nextGhostId,
+      cpMain: {},
+      cpGhost: {},
+      lastScore: null,
+      writtenNotes: "",
+      updatedAt: Date.now(),
+    };
+
+    // Always keep name fresh (if file name changed)
+    sess.clipName = clip.name;
+
+    // Load session values into UI state (do not overwrite user toggles if not needed)
+    setMode(sess.mode ?? nextMode);
+    setView(sess.view ?? nextView);
+    setFps(sess.fps ?? nextFps);
+    setGhostId(sess.ghostClipId ?? nextGhostId);
+
+    setCpMain(sess.cpMain ?? {});
+    setCpGhost(sess.cpGhost ?? {});
+    setScoreReport(sess.lastScore ?? null);
+    setWrittenNotes(sess.writtenNotes ?? "");
+
+    map[clip.id] = sess;
+    sessionsRef.current = map;
+    saveSessions(map);
+  }
+
+  function persistSessionPatch(patch: Partial<SessionData>) {
+    if (!mainClip) return;
+    const map = sessionsRef.current || {};
+    const cur = map[mainClip.id] ?? {
+      clipId: mainClip.id,
+      clipName: mainClip.name,
+      mode,
+      view,
+      fps,
+      ghostClipId: ghostId,
+      cpMain: {},
+      cpGhost: {},
+      lastScore: null,
+      writtenNotes: "",
+      updatedAt: Date.now(),
+    };
+
+    const next: SessionData = {
+      ...cur,
+      ...patch,
+      clipName: mainClip.name,
+      updatedAt: Date.now(),
+    };
+
+    map[mainClip.id] = next;
+    sessionsRef.current = map;
+    saveSessions(map);
+  }
+
+  /** -------- Reset analysis (but keep persisted session values) when switching main clip -------- */
   useEffect(() => {
     histRef.current = [];
     ghostHistRef.current = [];
-
     baseNoseRef.current = null;
     baseWristRef.current = null;
-    ghostBaseNoseRef.current = null;
-    ghostBaseWristRef.current = null;
-
     mainLmksRef.current = null;
     ghostLmksRef.current = null;
 
-    setCpMain({});
-    setCpGhost({});
-    setScoreOpen(false);
-    setScoreReport(null);
-
     setLive({ sep: NaN, tilt: NaN, stride: NaN, headDrift: NaN, handPath: NaN, relHeight: NaN });
-  }, [mode, view, mainId, ghostId, fps]);
 
+    if (mainClip) {
+      ensureSessionForMain(mainClip, ghostId, mode, view, fps);
+    } else {
+      setCpMain({});
+      setCpGhost({});
+      setScoreReport(null);
+      setWrittenNotes("");
+      setScoreOpen(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mainId]);
+
+  /** Persist core settings when they change */
+  useEffect(() => {
+    if (!mainClip) return;
+    persistSessionPatch({ mode, view, fps, ghostClipId: ghostId });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, view, fps, ghostId]);
+
+  /** Persist CP maps when changed */
+  useEffect(() => {
+    if (!mainClip) return;
+    persistSessionPatch({ cpMain });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cpMain]);
+  useEffect(() => {
+    if (!mainClip) return;
+    persistSessionPatch({ cpGhost });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cpGhost]);
+
+  /** Persist written notes */
+  useEffect(() => {
+    if (!mainClip) return;
+    persistSessionPatch({ writtenNotes });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [writtenNotes]);
+
+  /** -------- Clip upload -------- */
   function addClips(files: FileList | null) {
     if (!files || files.length === 0) return;
     const added: Clip[] = [];
@@ -500,7 +649,6 @@ export default function Page() {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     rafRef.current = null;
   }
-
   function startLoop() {
     if (rafRef.current != null) return;
     rafRef.current = requestAnimationFrame(tick);
@@ -518,6 +666,8 @@ export default function Page() {
     if (modeX === "pitching") {
       const fp = typeof current["foot_plant"] === "number" ? current["foot_plant"] : detectFootPlant(hist, fpsX);
       const rel = typeof current["release"] === "number" ? current["release"] : detectRelease(hist);
+
+      // max sep between plant and release (if both exist)
       const maxSep =
         typeof current["max_sep"] === "number"
           ? current["max_sep"]
@@ -531,6 +681,7 @@ export default function Page() {
     } else {
       const load = typeof current["load"] === "number" ? current["load"] : detectLoad(hist);
       const contact = typeof current["contact"] === "number" ? current["contact"] : detectContact(hist);
+
       const maxSep =
         typeof current["max_sep"] === "number"
           ? current["max_sep"]
@@ -549,7 +700,6 @@ export default function Page() {
     if (!v) return null;
     return Math.round(v.currentTime * fps);
   }
-
   function currentFrameGhost() {
     const gv = ghostVidRef.current;
     if (!gv) return null;
@@ -561,7 +711,6 @@ export default function Page() {
     if (typeof f !== "number") return;
     setCpMain((prev) => ({ ...prev, [cp]: f }));
   }
-
   function setGhostCP(cp: CP) {
     const f = currentFrameGhost();
     if (typeof f !== "number") return;
@@ -576,7 +725,7 @@ export default function Page() {
     return null;
   }
 
-  /** ✅ FIXED: detectForVideo returns result synchronously */
+  /** ✅ detectForVideo is synchronous in @mediapipe/tasks-vision */
   function detectPoseOnVideo(video: HTMLVideoElement): Pt[] {
     const pose = poseRef.current;
     if (!pose) return [];
@@ -585,6 +734,36 @@ export default function Page() {
     return lmks;
   }
 
+  /** -------- FRAME STEPPING (Option 1 buttons) -------- */
+  function pauseAndSeekToFrame(targetFrame: number) {
+    const v = vidRef.current;
+    if (!v) return;
+
+    v.pause();
+    stopLoop();
+
+    const dur = v.duration;
+    const maxFrame = Number.isFinite(dur) && dur > 0 ? Math.floor(dur * fps) : targetFrame;
+    const f = clamp(targetFrame, 0, maxFrame);
+
+    v.currentTime = f / fps;
+
+    const onSeeked = () => {
+      v.removeEventListener("seeked", onSeeked);
+      // single redraw at this frame
+      tick();
+    };
+    v.addEventListener("seeked", onSeeked);
+  }
+
+  function stepFrames(delta: number) {
+    const v = vidRef.current;
+    if (!v) return;
+    const curFrame = Math.round(v.currentTime * fps);
+    pauseAndSeekToFrame(curFrame + delta);
+  }
+
+  /** -------- Main render loop -------- */
   function tick() {
     const v = vidRef.current;
     const c = canvasRef.current;
@@ -608,31 +787,46 @@ export default function Page() {
     ctx.clearRect(0, 0, W, H);
     ctx.drawImage(v, 0, 0, W, H);
 
-    // ghost overlay (video)
+    // ghost overlay video
     if (ghostMode !== "off" && ghostClip) {
       const gv = ghostVidRef.current;
       if (gv && gv.readyState >= 2) {
         if (ghostMode === "always") {
           gv.currentTime = v.currentTime;
-        } else if (ghostMode === "checkpoints") {
+        } else {
+          // checkpoints mode
           const frameNow = Math.round(v.currentTime * fps);
           const near = findNearestCP(frameNow, cpMain, 2);
+
           if (near) {
             const gFrame = cpGhost[near];
             if (typeof gFrame === "number") gv.currentTime = gFrame / fps;
           } else {
-            gv.currentTime = v.currentTime;
+            // strict lock -> no ghost unless at CP
+            if (strictCPLock) {
+              // draw nothing
+            } else {
+              gv.currentTime = v.currentTime;
+            }
           }
         }
 
-        ctx.save();
-        ctx.globalAlpha = ghostOpacity;
-        ctx.drawImage(gv, 0, 0, W, H);
-        ctx.restore();
+        // draw ghost only if not strict+not near
+        const allowGhost =
+          ghostMode === "always" ||
+          !strictCPLock ||
+          (ghostMode === "checkpoints" && !!findNearestCP(Math.round(v.currentTime * fps), cpMain, 2));
+
+        if (allowGhost) {
+          ctx.save();
+          ctx.globalAlpha = ghostOpacity;
+          ctx.drawImage(gv, 0, 0, W, H);
+          ctx.restore();
+        }
       }
     }
 
-    // ✅ Pose detect main (synchronous)
+    // Pose detect main
     const lmks = detectPoseOnVideo(v);
     if (lmks.length) {
       mainLmksRef.current = lmks;
@@ -642,7 +836,7 @@ export default function Page() {
       const sep = hipShoulderSeparationDeg(lmks);
 
       histRef.current.push({ t, frame, lmks, sepDeg: sep });
-      const maxLen = Math.max(400, Math.round(fps * 8));
+      const maxLen = Math.max(500, Math.round(fps * 10));
       if (histRef.current.length > maxLen) histRef.current.shift();
 
       if (!baseNoseRef.current && lmks[LM.nose]) baseNoseRef.current = lmks[LM.nose];
@@ -659,20 +853,29 @@ export default function Page() {
 
       setLive({ sep, tilt, stride, headDrift, handPath, relHeight });
 
+      // Auto CP only fills missing ones (no overwrites)
       const next = autoCheckpoints(mode, histRef.current, fps, cpMain);
-      if (next) setCpMain((prev) => ({ ...prev, ...next }));
+      if (next) {
+        setCpMain((prev) => {
+          let changed = false;
+          const merged: Partial<Record<CP, number>> = { ...prev };
+          for (const k of Object.keys(next) as CP[]) {
+            if (typeof merged[k] !== "number" && typeof next[k] === "number") {
+              merged[k] = next[k];
+              changed = true;
+            }
+          }
+          return changed ? merged : prev;
+        });
+      }
     }
 
-    // ✅ Pose detect ghost (if enabled)
+    // Pose detect ghost (to draw skeleton + allow preview quality)
     if (ghostMode !== "off" && ghostClip) {
       const gv = ghostVidRef.current;
       if (gv && gv.readyState >= 2) {
         const gLmks = detectPoseOnVideo(gv);
-        if (gLmks.length) {
-          ghostLmksRef.current = gLmks;
-          if (!ghostBaseNoseRef.current && gLmks[LM.nose]) ghostBaseNoseRef.current = gLmks[LM.nose];
-          if (!ghostBaseWristRef.current) ghostBaseWristRef.current = gLmks[LM.rWrist] || gLmks[LM.lWrist] || null;
-        }
+        if (gLmks.length) ghostLmksRef.current = gLmks;
       }
     }
 
@@ -686,18 +889,25 @@ export default function Page() {
     }
 
     if (showSkeleton && ghostMode !== "off" && ghostLmksRef.current?.length) {
-      ctx.save();
-      ctx.strokeStyle = `rgba(255,255,255,${ghostOpacity})`;
-      ctx.fillStyle = `rgba(255,255,255,${ghostOpacity})`;
-      drawSkeleton(ctx, ghostLmksRef.current, W, H);
-      ctx.restore();
+      const allowGhostSkel =
+        ghostMode === "always" ||
+        !strictCPLock ||
+        (ghostMode === "checkpoints" && !!findNearestCP(Math.round(v.currentTime * fps), cpMain, 2));
+
+      if (allowGhostSkel) {
+        ctx.save();
+        ctx.strokeStyle = `rgba(255,255,255,${ghostOpacity})`;
+        ctx.fillStyle = `rgba(255,255,255,${ghostOpacity})`;
+        drawSkeleton(ctx, ghostLmksRef.current, W, H);
+        ctx.restore();
+      }
     }
 
     if (!v.paused && !v.ended) rafRef.current = requestAnimationFrame(tick);
     else rafRef.current = null;
   }
 
-  /** Build ghost checkpoints by sampling early portion (fast) */
+  /** -------- Ghost CP build (sample window, then autoCheckpoints) -------- */
   async function buildGhostCheckpoints() {
     if (!ghostClip || !poseReady) return;
     const gv = ghostVidRef.current;
@@ -714,11 +924,9 @@ export default function Page() {
     ghostHistRef.current = [];
     setCpGhost({});
     ghostLmksRef.current = null;
-    ghostBaseNoseRef.current = null;
-    ghostBaseWristRef.current = null;
 
     const analyzeWindow = mode === "pitching" ? Math.min(gv.duration || 0, 4.0) : Math.min(gv.duration || 0, 3.0);
-    const samples = mode === "pitching" ? 120 : 90;
+    const samples = mode === "pitching" ? 140 : 110;
 
     for (let i = 0; i < samples; i++) {
       const t = (i / (samples - 1)) * analyzeWindow;
@@ -736,9 +944,6 @@ export default function Page() {
 
       ghostLmksRef.current = lmks;
 
-      if (!ghostBaseNoseRef.current && lmks[LM.nose]) ghostBaseNoseRef.current = lmks[LM.nose];
-      if (!ghostBaseWristRef.current) ghostBaseWristRef.current = lmks[LM.rWrist] || lmks[LM.lWrist] || null;
-
       const frame = Math.round(t * fps);
       const sep = hipShoulderSeparationDeg(lmks);
       ghostHistRef.current.push({ t, frame, lmks, sepDeg: sep });
@@ -751,16 +956,25 @@ export default function Page() {
 
   useEffect(() => {
     if (!ghostClip || !poseReady) return;
-    const t = setTimeout(() => buildGhostCheckpoints(), 200);
+    const t = setTimeout(() => buildGhostCheckpoints(), 250);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ghostId, mode, fps, poseReady]);
 
+  /** -------- Ghost preview buttons -------- */
+  function previewGhostAt(cp: CP) {
+    const gv = ghostVidRef.current;
+    if (!gv) return;
+    const gFrame = cpGhost[cp];
+    if (typeof gFrame !== "number") return;
+    gv.pause();
+    gv.currentTime = gFrame / fps;
+  }
+
+  /** -------- Scoring + Written Evaluation -------- */
   function computeScore(): ScoreReport | null {
-    // scoring requires CPs exist on main
     if (!isCPComplete(mode, cpMain)) return null;
 
-    // pull frames at CPs
     const rows: { sep: number; tilt: number; drift: number; path: number; stride: number }[] = [];
     const baseN = baseNoseRef.current;
     const baseW = baseWristRef.current;
@@ -768,11 +982,10 @@ export default function Page() {
     for (const cp of cpList) {
       const f = cpMain[cp];
       if (typeof f !== "number") continue;
-
-      // nearest in history
       const hist = histRef.current;
       if (!hist.length) continue;
 
+      // nearest frame
       let best = hist[0];
       let bestD = Math.abs(hist[0].frame - f);
       for (let i = 1; i < hist.length; i++) {
@@ -803,13 +1016,20 @@ export default function Page() {
 
     const isPitch = mode === "pitching";
 
+    // posture (tilt)
     const posture = scoreFromRange(tiltAvg, 0, isPitch ? 18 : 22, 0, 45);
+
+    // stability (head drift)
     const stability = scoreFromRange(driftAvg, 0, 0.02, 0.08, 0.12);
+
+    // efficiency (hand path) — pitch generally tighter
     const efficiency = scoreFromRange(pathAvg, isPitch ? 0.02 : 0.03, isPitch ? 0.10 : 0.14, 0.22, 0.30);
 
+    // sequencing (separation peak)
     const sepPeak = Math.max(...rows.map((r) => (Number.isFinite(r.sep) ? r.sep : -Infinity)));
     const sequencing = scoreFromRange(sepPeak, isPitch ? 25 : 30, isPitch ? 70 : 85, 5, 110);
 
+    // power proxy (sequencing + stride)
     const strideScore = scoreFromRange(strideAvg, 0.18, 0.40, 0.05, 0.60);
     const power = scoreClamp(0.55 * sequencing + 0.45 * strideScore);
 
@@ -850,10 +1070,20 @@ export default function Page() {
       fixes.push(isPitch ? "Tighten hand break and path into launch." : "Shorten knob path; avoid wrap.");
     }
 
+    // Mode-specific coaching cues (additive)
+    if (isPitch) {
+      notes.push("Pitching focus: brace timing + consistent head position into release.");
+      fixes.push("Land soft, then brace—don’t leak forward past plant.");
+    } else {
+      notes.push("Hitting focus: keep posture through contact and avoid early head pull-off.");
+      fixes.push("Let the barrel work—don’t drag the hands around.");
+    }
+
     const topFixes = Array.from(new Set(fixes)).slice(0, 3);
 
     return {
       mode,
+      view,
       overall: Math.round(overall),
       subs: {
         posture: Math.round(posture),
@@ -872,8 +1102,10 @@ export default function Page() {
     if (!rep) return;
     setScoreReport(rep);
     setScoreOpen(true);
+    persistSessionPatch({ lastScore: rep });
   }
 
+  /** -------- Styling -------- */
   const styles = useMemo(() => {
     return {
       page: {
@@ -934,17 +1166,34 @@ export default function Page() {
       video: { position: "absolute", inset: 0, width: "100%", height: "100%", objectFit: "contain" } as React.CSSProperties,
       canvas: { position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" } as React.CSSProperties,
       hint: { fontSize: 12, color: "#9db0c8" } as React.CSSProperties,
+      label: { fontSize: 11, color: "#9db0c8", fontWeight: 900 } as React.CSSProperties,
+      textArea: {
+        width: "100%",
+        minHeight: 90,
+        background: "#0c121b",
+        border: "1px solid #2a354a",
+        borderRadius: 12,
+        padding: 10,
+        color: "#e9eef5",
+        fontSize: 12,
+        lineHeight: 1.4,
+        resize: "vertical" as const,
+      },
     };
   }, []);
 
   return (
     <div style={styles.page}>
+      {/* HEADER */}
       <div style={{ ...styles.card, marginBottom: 12 }}>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
           <div>
-            <div style={styles.h1}>Swing & Pitch Analyzer — Stick Figure + Ghost + Score</div>
+            <div style={styles.h1}>Swing & Pitch Analyzer — Phase 2 (No Lost Functions)</div>
             <div style={styles.sub}>
-              <span style={styles.pill}>View: {view}</span> <span style={styles.pill}>Mode: {mode}</span>
+              <span style={styles.pill}>View: {view}</span>{" "}
+              <span style={styles.pill}>Mode: {mode}</span>{" "}
+              <span style={styles.pill}>FPS: {fps}</span>{" "}
+              <span style={styles.pill}>Sessions: Saved per clip</span>
             </div>
           </div>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
@@ -956,18 +1205,21 @@ export default function Page() {
         <div style={{ height: 10 }} />
 
         <div style={styles.row}>
+          {/* Mode */}
           <div style={styles.row}>
             <span style={styles.pill}>Mode</span>
             <button style={styles.btn(mode === "pitching")} onClick={() => setMode("pitching")}>Pitching</button>
             <button style={styles.btn(mode === "hitting")} onClick={() => setMode("hitting")}>Hitting</button>
           </div>
 
+          {/* View */}
           <div style={styles.row}>
             <span style={styles.pill}>View</span>
             <button style={styles.btn(view === "side")} onClick={() => setView("side")}>Side</button>
             <button style={styles.btn(view === "front")} onClick={() => setView("front")}>Front</button>
           </div>
 
+          {/* FPS */}
           <div style={styles.row}>
             <span style={styles.pill}>FPS</span>
             <input
@@ -980,6 +1232,7 @@ export default function Page() {
             />
           </div>
 
+          {/* Ghost */}
           <div style={styles.row}>
             <span style={styles.pill}>Ghost</span>
             <select style={styles.input} value={ghostMode} onChange={(e) => setGhostMode(e.target.value as GhostMode)}>
@@ -987,6 +1240,11 @@ export default function Page() {
               <option value="always">Always</option>
               <option value="checkpoints">3 checkpoints</option>
             </select>
+
+            <span style={styles.pill}>Strict CP Lock</span>
+            <button style={styles.btn(strictCPLock)} onClick={() => setStrictCPLock((s) => !s)}>
+              {strictCPLock ? "On" : "Off"}
+            </button>
 
             <span style={styles.pill}>Opacity</span>
             <input
@@ -1008,6 +1266,7 @@ export default function Page() {
             </button>
           </div>
 
+          {/* Add clips */}
           <label style={{ ...styles.btn(), display: "inline-flex", alignItems: "center", gap: 8 }}>
             Add Clips
             <input type="file" accept="video/*" multiple style={{ display: "none" }} onChange={(e) => addClips(e.target.files)} />
@@ -1016,7 +1275,7 @@ export default function Page() {
       </div>
 
       <div style={styles.grid as any}>
-        {/* LEFT */}
+        {/* LEFT: Player + Overlay */}
         <div style={styles.card}>
           <div style={{ display: "flex", justifyContent: "space-between", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -1028,14 +1287,23 @@ export default function Page() {
 
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <button style={styles.btn()} onClick={() => vidRef.current?.play()} disabled={!mainClip}>Play</button>
-              <button style={styles.btn()} onClick={() => vidRef.current?.pause()} disabled={!mainClip}>Pause</button>
+              <button style={styles.btn()} onClick={() => { vidRef.current?.pause(); stopLoop(); }} disabled={!mainClip}>Pause</button>
               <button
                 style={styles.btn()}
-                onClick={() => { const v = vidRef.current; if (v) v.currentTime = 0; }}
+                onClick={() => {
+                  const v = vidRef.current;
+                  if (v) { v.pause(); stopLoop(); v.currentTime = 0; tick(); }
+                }}
                 disabled={!mainClip}
               >
                 Reset
               </button>
+
+              {/* Frame step buttons (Option 1) */}
+              <button style={styles.btn()} onClick={() => stepFrames(-5)} disabled={!mainClip}>-5</button>
+              <button style={styles.btn()} onClick={() => stepFrames(-1)} disabled={!mainClip}>⟵ Prev frame</button>
+              <button style={styles.btn()} onClick={() => stepFrames(+1)} disabled={!mainClip}>Next frame ⟶</button>
+              <button style={styles.btn()} onClick={() => stepFrames(+5)} disabled={!mainClip}>+5</button>
 
               <button style={styles.btn()} onClick={handleScoreClick} disabled={!isCPComplete(mode, cpMain)}>
                 Score Session
@@ -1048,7 +1316,7 @@ export default function Page() {
           <div style={styles.videoWrap}>
             {!mainClip ? (
               <div style={{ padding: 14, color: "#9db0c8", fontSize: 13 }}>
-                Add clips, then select a Main clip below. Ghost clip optional.
+                Add clips, then select a Main clip on the right. Ghost clip optional.
               </div>
             ) : (
               <>
@@ -1061,9 +1329,19 @@ export default function Page() {
                   onPlay={() => startLoop()}
                   onPause={() => stopLoop()}
                 />
-                {ghostClip && <video ref={ghostVidRef} src={ghostClip.url} muted playsInline preload="auto" style={{ display: "none" }} />}
+                {ghostClip && (
+                  <video
+                    ref={ghostVidRef}
+                    src={ghostClip.url}
+                    muted
+                    playsInline
+                    preload="auto"
+                    style={{ display: "none" }}
+                  />
+                )}
                 <canvas ref={canvasRef} style={styles.canvas} />
 
+                {/* CP overlay */}
                 <div style={{ position: "absolute", left: 10, top: 10, display: "grid", gap: 6 }}>
                   {cpList.map((cp) => (
                     <div key={cp} style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
@@ -1073,6 +1351,9 @@ export default function Page() {
                       </span>
                       <button style={styles.btn()} onClick={() => setMainCP(cp)} disabled={!mainClip}>Set Main = Now</button>
                       <button style={styles.btn()} onClick={() => setGhostCP(cp)} disabled={!ghostClip}>Set Ghost = Now</button>
+                      <button style={styles.btn()} onClick={() => previewGhostAt(cp)} disabled={!ghostClip || typeof cpGhost[cp] !== "number"}>
+                        Preview Ghost @ {cpLabel(mode, cp)}
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -1082,6 +1363,7 @@ export default function Page() {
 
           <div style={{ height: 12 }} />
 
+          {/* Metrics */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
             <MetricCard label="Separation" value={`${fmtNum(live.sep, 1)}°`} hint="Hip–shoulder angle diff" />
             <MetricCard label="Trunk Tilt" value={`${fmtNum(live.tilt, 1)}°`} hint="Tilt from vertical" />
@@ -1092,16 +1374,61 @@ export default function Page() {
           </div>
 
           <div style={{ height: 12 }} />
+
+          {/* Mode-defined guidance */}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <div style={{ background: "#0c121b", border: "1px solid #1b2332", borderRadius: 12, padding: 10 }}>
+              <div style={styles.label}>{mode === "pitching" ? "Pitching focus metrics (Phase 2)" : "Hitting focus metrics (Phase 2)"}</div>
+              <div style={{ fontSize: 12, color: "#cfe0f3", marginTop: 6, lineHeight: 1.45 }}>
+                {mode === "pitching" ? (
+                  <>
+                    • Foot Plant timing (auto)<br />
+                    • Max Separation timing (auto)<br />
+                    • Release timing (auto)<br />
+                    • Head stability (drift)<br />
+                    • Hand path efficiency<br />
+                    • Posture (tilt)<br />
+                    • Stride proxy (anchor to hip width later)
+                  </>
+                ) : (
+                  <>
+                    • Load timing (auto)<br />
+                    • Max Separation timing (auto)<br />
+                    • Contact timing (auto)<br />
+                    • Head stability through contact<br />
+                    • Hand path efficiency<br />
+                    • Posture (tilt)<br />
+                    • Stride/width proxy (later normalize)
+                  </>
+                )}
+              </div>
+            </div>
+
+            <div style={{ background: "#0c121b", border: "1px solid #1b2332", borderRadius: 12, padding: 10 }}>
+              <div style={styles.label}>Written notes (saved per clip)</div>
+              <textarea
+                style={styles.textArea}
+                value={writtenNotes}
+                onChange={(e) => setWrittenNotes(e.target.value)}
+                placeholder="Type coach notes here — they save automatically for this clip."
+              />
+              <div style={{ marginTop: 6, fontSize: 11, color: "#9db0c8" }}>
+                Tip: score locks to CPs. Use frame step buttons to set CPs precisely.
+              </div>
+            </div>
+          </div>
+
+          <div style={{ height: 12 }} />
           <div style={styles.hint}>
-            If Score is disabled: play 1–3 seconds so CPs auto-fill, or scrub and click “Set Main = Now” on each checkpoint.
+            Score disabled? Play 1–3 seconds so CPs auto-fill, or scrub/step and click “Set Main = Now” for each checkpoint.
           </div>
         </div>
 
-        {/* RIGHT */}
+        {/* RIGHT: Library + Session controls */}
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={styles.card}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <div style={{ fontWeight: 900, fontSize: 13 }}>Clip Library</div>
+              <div style={{ fontWeight: 900, fontSize: 13 }}>Clip Library (Sessions Persist)</div>
               <div style={{ display: "flex", gap: 8 }}>
                 <button style={styles.btn()} onClick={() => { setMainId(null); setGhostId(null); }} disabled={!clips.length}>
                   Unselect
@@ -1113,6 +1440,8 @@ export default function Page() {
                     setClips([]);
                     setMainId(null);
                     setGhostId(null);
+                    sessionsRef.current = {};
+                    saveSessions({});
                   }}
                   disabled={!clips.length}
                 >
@@ -1146,6 +1475,11 @@ export default function Page() {
                         {c.name}
                       </div>
                       <div style={{ fontSize: 11, color: "#9db0c8" }}>{new Date(c.createdAt).toLocaleString()}</div>
+                      {sessionsRef.current?.[c.id]?.lastScore && (
+                        <div style={{ fontSize: 11, color: "#9db0c8", marginTop: 2 }}>
+                          Last score: <b>{sessionsRef.current[c.id].lastScore?.overall}</b> ({sessionsRef.current[c.id].mode}/{sessionsRef.current[c.id].view})
+                        </div>
+                      )}
                     </div>
 
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -1159,14 +1493,13 @@ export default function Page() {
           </div>
 
           <div style={styles.card}>
-            <div style={{ fontWeight: 900, fontSize: 13, marginBottom: 8 }}>How to get Score working (fast)</div>
-            <ol style={{ margin: 0, paddingLeft: 18, color: "#cfe0f3", fontSize: 12, lineHeight: 1.5 }}>
-              <li>Select a Main clip.</li>
-              <li>Hit Play for 1–3 seconds.</li>
-              <li>Checkpoints should auto-fill.</li>
-              <li>If they don’t, scrub to each point and click “Set Main = Now”.</li>
-              <li>Then click “Score Session”.</li>
-            </ol>
+            <div style={{ fontWeight: 900, fontSize: 13, marginBottom: 8 }}>Phase 2 operating rules (so nothing gets lost)</div>
+            <ul style={{ margin: 0, paddingLeft: 18, color: "#cfe0f3", fontSize: 12, lineHeight: 1.5 }}>
+              <li>Every clip has a saved Session: checkpoints, notes, last score, mode/view/fps, ghost choice.</li>
+              <li>Frame stepping works while paused and updates stick + ghost + metrics.</li>
+              <li>Ghost “3 checkpoints” can be strict (only visible at CP) or loose (follows time when not at CP).</li>
+              <li>Auto CP fills only missing points — manual CP always wins.</li>
+            </ul>
           </div>
         </div>
       </div>
@@ -1199,23 +1532,9 @@ export default function Page() {
           >
             <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
               <div style={{ fontWeight: 900, fontSize: 14 }}>
-                Written Evaluation — {scoreReport.mode.toUpperCase()} (Overall {scoreReport.overall}/100)
+                Written Evaluation — {scoreReport.mode.toUpperCase()} / {scoreReport.view.toUpperCase()} (Overall {scoreReport.overall}/100)
               </div>
-              <button
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 10,
-                  border: "1px solid #2a354a",
-                  background: "#0c121b",
-                  color: "#e9eef5",
-                  cursor: "pointer",
-                  fontSize: 12,
-                  fontWeight: 700,
-                }}
-                onClick={() => setScoreOpen(false)}
-              >
-                Close
-              </button>
+              <button style={styles.btn()} onClick={() => setScoreOpen(false)}>Close</button>
             </div>
 
             <div style={{ height: 10 }} />
@@ -1243,7 +1562,7 @@ export default function Page() {
             </ul>
 
             <div style={{ marginTop: 10, fontSize: 11, color: "#9db0c8" }}>
-              These are 2D landmark proxies. Next phase adds smoothing, confidence gating, brace, arm slot, and timing peaks.
+              These are 2D landmark proxies. Next lift is smoothing + confidence gating + timing curves (peaks) per metric.
             </div>
           </div>
         </div>
